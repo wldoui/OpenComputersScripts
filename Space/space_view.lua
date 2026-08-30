@@ -169,7 +169,33 @@ local function apiGetSatellites(name)
   return list
 end
 
+-- ===================== KNOWN SYSTEM ROSTER (STRUCTURE-ONLY FALLBACK) =====================
+-- This is NOT invented API data. It's the static body/parent roster you
+-- already provided (source: "NTM-Space 1.12.2-0.9.2 SolarSystem"). It is
+-- used ONLY to know which names exist and who their parent is, so the
+-- tree stays complete even if a live getSatellites() call on your build
+-- returns a partial/contextual list (observed: getSatellites('kerbol')
+-- only returned one moon instead of every planet). Every numeric stat
+-- shown in the UI still comes from the LIVE getPlanetStats() call, never
+-- from this table - if live stats aren't available for a name, that body
+-- is shown as a stub and marked accordingly.
+
+local STATIC_CHILDREN = {
+  kerbol = { "moho", "eve", "kerbin", "duna", "dres", "jool", "sarnus", "urlum", "neidon", "plock" },
+  eve    = { "gilly" },
+  kerbin = { "mun", "minmus" },
+  duna   = { "ike" },
+  jool   = { "laythe", "vall", "tylo", "bop", "pol" },
+  sarnus = { "hale", "ovok", "eeloo", "slate", "tekto" },
+  urlum  = { "polta", "priax", "wal" },
+  wal    = { "tal" },
+  neidon = { "nissee", "thatmo" },
+  plock  = { "karen" },
+}
+
 -- ===================== SYSTEM DISCOVERY (BFS/DFS, real API only) =====================
+
+local lastError = nil
 
 local function findRoot(startName)
   local seen = {}
@@ -177,8 +203,11 @@ local function findRoot(startName)
   for _ = 1, 64 do
     if seen[current] then return current end
     seen[current] = true
-    local stats = apiGetPlanetStats(current)
-    if not stats then return current end
+    local stats, err = apiGetPlanetStats(current)
+    if not stats then
+      lastError = string.format("getPlanetStats('%s') failed: %s", tostring(current), tostring(err))
+      return current
+    end
     if stats.parent == nil or stats.parent == "" then
       return current
     end
@@ -187,16 +216,61 @@ local function findRoot(startName)
   return current
 end
 
+local staticOnlyNames = {}
+
 local function visit(name, depth, visited)
   if visited[name] then return end
   visited[name] = true
-  local stats = apiGetPlanetStats(name)
-  if not stats then return end
-  local sats = apiGetSatellites(name)
+
+  local stats, err = apiGetPlanetStats(name)
+  local liveSats, satErr = apiGetSatellites(name)
+
+  -- Union live satellites with the known static roster for this name,
+  -- so the tree can't collapse to "just one moon" if the live call is
+  -- contextual/partial. Anything ONLY present in the static list is
+  -- flagged so the UI can show it's structural knowledge, not a live
+  -- sensor reading.
+  local liveSet = {}
+  local sats = {}
+  for _, s in ipairs(liveSats) do
+    liveSet[s] = true
+    sats[#sats + 1] = s
+  end
+  if STATIC_CHILDREN[name] then
+    for _, s in ipairs(STATIC_CHILDREN[name]) do
+      if not liveSet[s] then
+        sats[#sats + 1] = s
+        staticOnlyNames[s] = true
+      end
+    end
+  end
+
+  if not stats then
+    -- getPlanetStats() failed for this name. This is expected for the
+    -- root star in some builds (stats aren't queryable for the star
+    -- itself). Keep a minimal stub instead of dropping the whole
+    -- subtree, and keep walking its satellites via getSatellites().
+    stats = {
+      name = name,
+      parent = nil,
+      star = name,
+      isStub = true,
+      statsError = err,
+    }
+    lastError = string.format(
+      "getPlanetStats('%s') unavailable (%s) - kept as root/star stub",
+      tostring(name), tostring(err))
+  end
+
+  if satErr and #liveSats == 0 then
+    lastError = string.format("getSatellites('%s') failed: %s", tostring(name), tostring(satErr))
+  end
+
   stats.satellites = sats
   stats.depth = depth
   bodies[name] = stats
   order[#order + 1] = name
+
   for _, s in ipairs(sats) do
     visit(s, depth + 1, visited)
   end
@@ -206,6 +280,8 @@ local function scanSystem()
   bodies = {}
   order = {}
   rootName = nil
+  lastError = nil
+  staticOnlyNames = {}
 
   if not stardar then
     return false, "ntm_stardar not connected (attach via OC cable, no adapter needed)"
@@ -222,7 +298,7 @@ local function scanSystem()
   rootName = root
 
   if #order == 0 then
-    return false, "discovery produced no bodies"
+    return false, "discovery produced no bodies. Last error: " .. tostring(lastError or "unknown")
   end
   return true
 end
@@ -373,6 +449,7 @@ local function drawList()
       local marker = "."
       local fg = COL_TEXT
       if isStarBody(stats) then marker, fg = "*", COL_STAR
+      elseif staticOnlyNames[entry.name] then marker, fg = "?", COL_DIM
       elseif stats.landable then marker, fg = "o", COL_ROCKY
       else marker, fg = "0", COL_GAS end
       local label = string.rep("  ", entry.depth) .. marker .. " " .. entry.name
@@ -407,20 +484,33 @@ local function drawArtAndInfo()
 
   -- stats panel
   box(INFO_X, STATS_Y, INFO_W, H - STATS_Y - 3, "TELEMETRY")
-  local lines = {
-    string.format("PARENT      %s", tostring(stats.parent or "-")),
-    string.format("STAR        %s", tostring(stats.star or "-")),
-    string.format("LOCKED TO   %s", tostring(stats.tidallyLockedTo or "-")),
-    string.format("LANDABLE    %s", tostring(stats.landable)),
-    string.format("RADIUS      %s km", fmtNum(stats.radiusKm, 1)),
-    string.format("MASS        %s kg", tostring(stats.massKg)),
-    string.format("GRAVITY     %s m/s^2", fmtNum(stats.surfaceGravity, 3)),
-    string.format("SEMI-MAJOR  %s km", fmtNum(stats.semiMajorAxisKm, 0)),
-    string.format("SUN POWER   %s %%", fmtNum((stats.sunPower or 0) * 100, 2)),
-    string.format("ORBIT PER.  %s days", fmtNum(stats.orbitalPeriod, 2)),
-    string.format("ROT PERIOD  %s ticks", fmtNum(stats.rotationalPeriod, 0)),
-    string.format("SATELLITES  %d", stats.satellites and #stats.satellites or 0),
-  }
+  local lines
+  if stats.isStub then
+    lines = {
+      "ROOT / STAR",
+      "",
+      string.format("SATELLITES  %d", stats.satellites and #stats.satellites or 0),
+      "",
+      "getPlanetStats() is not queryable for",
+      "this body on your build (treated as",
+      "the system's root/star).",
+    }
+  else
+    lines = {
+      string.format("PARENT      %s", tostring(stats.parent or "-")),
+      string.format("STAR        %s", tostring(stats.star or "-")),
+      string.format("LOCKED TO   %s", tostring(stats.tidallyLockedTo or "-")),
+      string.format("LANDABLE    %s", tostring(stats.landable)),
+      string.format("RADIUS      %s km", fmtNum(stats.radiusKm, 1)),
+      string.format("MASS        %s kg", tostring(stats.massKg)),
+      string.format("GRAVITY     %s m/s^2", fmtNum(stats.surfaceGravity, 3)),
+      string.format("SEMI-MAJOR  %s km", fmtNum(stats.semiMajorAxisKm, 0)),
+      string.format("SUN POWER   %s %%", fmtNum((stats.sunPower or 0) * 100, 2)),
+      string.format("ORBIT PER.  %s days", fmtNum(stats.orbitalPeriod, 2)),
+      string.format("ROT PERIOD  %s ticks", fmtNum(stats.rotationalPeriod, 0)),
+      string.format("SATELLITES  %d", stats.satellites and #stats.satellites or 0),
+    }
+  end
   setC(COL_TEXT, COL_BG)
   for i, l in ipairs(lines) do
     if STATS_Y + i < H - 2 then
@@ -465,14 +555,171 @@ local function drawStatusBar()
   setC(statusColor, COL_BG)
   gpu.set(2, H - 1, padRight(statusMsg, W - 4))
   setC(COL_DIM, COL_BG)
-  gpu.set(2, H, "UP/DOWN select | ENTER focus | R rescan | Q quit")
+  gpu.set(2, H, "UP/DOWN select | R rescan | M map | D diagnostics | Q quit")
+end
+
+-- ===================== SYSTEM MAP (star + orbits, pseudo-3D motion) =====================
+-- Real data used: hierarchy (parent/child), semiMajorAxisKm (ring order),
+-- orbitalPeriod (relative angular speed). NOT real: absolute orbital
+-- phase/position - ntm_stardar's documented API doesn't expose live
+-- coordinates, so starting angle is arbitrary and motion is illustrative,
+-- scaled for visibility, not 1:1 with in-game time.
+
+local MAP_ANIM_SCALE = 0.15
+
+local function sortedChildrenByDistance(names)
+  local list = {}
+  for _, n in ipairs(names) do if bodies[n] then list[#list + 1] = n end end
+  table.sort(list, function(a, b)
+    local sa = bodies[a].semiMajorAxisKm or 1e18
+    local sb = bodies[b].semiMajorAxisKm or 1e18
+    return sa < sb
+  end)
+  return list
+end
+
+local function drawSystemMap()
+  local x, y, w, h = INFO_X, ART_Y, INFO_W, H - ART_Y - 3
+  box(x, y, w, h, "SYSTEM MAP // relative orbits (illustrative motion)")
+  if not rootName or not bodies[rootName] then
+    setC(COL_DIM, COL_BG)
+    gpu.set(x + 2, y + 2, "No system scanned yet. Press R.")
+    return
+  end
+
+  local cx, cy = x + math.floor(w / 2), y + math.floor(h / 2)
+  local rootStats = bodies[rootName]
+  local planets = sortedChildrenByDistance(rootStats.satellites or {})
+  local n = math.max(1, #planets)
+  local maxR = math.min(math.floor(w / 2) - 3, math.floor(h / 2) - 2)
+  if maxR < 2 then maxR = 2 end
+
+  local t = computer.uptime()
+  local selName = flatList[selected] and flatList[selected].name or nil
+
+  -- star
+  setC(COL_STAR, COL_BG)
+  gpu.set(cx, cy, "★")
+
+  for i, pname in ipairs(planets) do
+    local pstats = bodies[pname]
+    local ringR = 2 + math.floor((i / n) * (maxR - 2))
+    local speed = 1 / (pstats.orbitalPeriod and pstats.orbitalPeriod > 0 and pstats.orbitalPeriod or 50)
+    local angle = (i - 1) * (2 * math.pi / n) + t * speed * MAP_ANIM_SCALE
+    local px = cx + math.floor(math.cos(angle) * ringR * 2)
+    local py = cy + math.floor(math.sin(angle) * ringR)
+
+    local marker = pstats.landable and "o" or "O"
+    local color = pstats.landable and COL_ROCKY or COL_GAS
+    if staticOnlyNames[pname] then marker, color = "?", COL_DIM end
+    if pname == selName then color = COL_STATUS_OK end
+
+    if px > x and px < x + w - 1 and py > y and py < y + h - 1 then
+      setC(color, COL_BG)
+      gpu.set(px, py, marker)
+      if pname == selName or n <= 6 then
+        setC(COL_DIM, COL_BG)
+        local lbl = string.upper(pname)
+        if px + unicode.len(lbl) + 1 < x + w - 1 then
+          gpu.set(px + 1, py, lbl)
+        end
+      end
+
+      -- moons: small ring around the planet's current position
+      local moons = sortedChildrenByDistance(pstats.satellites or {})
+      for j, mname in ipairs(moons) do
+        local mstats = bodies[mname]
+        local mSpeed = 1 / (mstats.orbitalPeriod and mstats.orbitalPeriod > 0 and mstats.orbitalPeriod or 10)
+        local mAngle = (j - 1) * (2 * math.pi / math.max(1, #moons)) + t * mSpeed * MAP_ANIM_SCALE * 3
+        local mx = px + math.floor(math.cos(mAngle) * 2 * 2)
+        local my = py + math.floor(math.sin(mAngle) * 2)
+        if mx > x and mx < x + w - 1 and my > y and my < y + h - 1 then
+          local mColor = (mname == selName) and COL_STATUS_OK or COL_DIM
+          if staticOnlyNames[mname] then mColor = COL_DIM end
+          setC(mColor, COL_BG)
+          gpu.set(mx, my, ".")
+        end
+      end
+    end
+  end
+end
+
+-- ===================== DIAGNOSTICS =====================
+-- Dumps real component list + raw stardar call results, since
+-- different NTM/HBM Space builds sometimes differ from the wiki.
+
+local diagMode = false
+local mapMode = false
+local diagLines = {}
+local diagScroll = 0
+
+local function runDiagnostics()
+  diagLines = {}
+  local function add(s) diagLines[#diagLines + 1] = s end
+
+  add("COMPONENT LIST (address / type):")
+  for address, ctype in component.list() do
+    add(string.format("  %s...  %s", address:sub(1, 8), ctype))
+  end
+  add("")
+
+  if not stardar then
+    add("ntm_stardar: NOT bound. Component not present under this address")
+    add("space. Check: is Star Dar block connected by OC cable directly")
+    add("(no adapter needed per docs), and is it in a loaded chunk?")
+    return
+  end
+
+  add("ntm_stardar: bound. Raw calls:")
+  local ok1, cur = pcall(stardar.getCurrentPlanet)
+  add(string.format("getCurrentPlanet() ok=%s -> %s (%s)", tostring(ok1), tostring(cur), type(cur)))
+
+  if ok1 and cur ~= nil then
+    local ok2, a, b, c, d, e, f, g, h, i, j, k, l, m, n =
+      pcall(stardar.getPlanetStats, cur)
+    add(string.format("getPlanetStats('%s') ok=%s", tostring(cur), tostring(ok2)))
+    local vals = { a, b, c, d, e, f, g, h, i, j, k, l, m, n }
+    for idx, v in ipairs(vals) do
+      add(string.format("  [%d] = %s  (%s)", idx, tostring(v), type(v)))
+    end
+
+    local ok3, packed = pcall(function() return table.pack(stardar.getSatellites(cur)) end)
+    add(string.format("getSatellites('%s') ok=%s", tostring(cur), tostring(ok3)))
+    if ok3 then
+      for idx = 1, packed.n do
+        add(string.format("  [%d] = %s", idx, tostring(packed[idx])))
+      end
+    end
+  end
+end
+
+local function drawDiagnostics()
+  local x, y, w, h = 2, 3, W - 2, H - 4
+  box(x, y, w, h, "DIAGNOSTICS  (D to close, UP/DOWN to scroll)")
+  setC(COL_TEXT, COL_BG)
+  local innerH = h - 2
+  diagScroll = clamp(diagScroll, 0, math.max(0, #diagLines - innerH))
+  for row = 0, innerH - 1 do
+    local line = diagLines[diagScroll + row + 1]
+    if line then
+      gpu.set(x + 2, y + 1 + row, padRight(line, w - 4))
+    end
+  end
 end
 
 local function drawFrame()
   drawHeader()
-  drawList()
-  drawArtAndInfo()
-  drawOrbitStrip()
+  if diagMode then
+    drawDiagnostics()
+  else
+    drawList()
+    if mapMode then
+      drawSystemMap()
+    else
+      drawArtAndInfo()
+      drawOrbitStrip()
+    end
+  end
   drawStatusBar()
 end
 
@@ -500,7 +747,22 @@ while running do
 
   if ev == "key_down" then
     local code = e[4]
-    if code == keyboard.keys.up then
+    if code == keyboard.keys.d then
+      diagMode = not diagMode
+      if diagMode then
+        bindStardar()
+        runDiagnostics()
+        diagScroll = 0
+      end
+    elseif diagMode then
+      if code == keyboard.keys.up then
+        diagScroll = math.max(0, diagScroll - 1)
+      elseif code == keyboard.keys.down then
+        diagScroll = diagScroll + 1
+      elseif code == keyboard.keys.q then
+        running = false
+      end
+    elseif code == keyboard.keys.up then
       selected = clamp(selected - 1, 1, math.max(1, #flatList))
     elseif code == keyboard.keys.down then
       selected = clamp(selected + 1, 1, math.max(1, #flatList))
@@ -508,6 +770,8 @@ while running do
       -- selection already drives info/orbit panels; enter just forces redraw
     elseif code == keyboard.keys.tab then
       orbitTall = not orbitTall
+    elseif code == keyboard.keys.m then
+      mapMode = not mapMode
     elseif code == keyboard.keys.r then
       bindStardar()
       rescan()
