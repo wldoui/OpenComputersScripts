@@ -220,17 +220,34 @@ local function parseStats(r)
           grav = s[12], rot = s[13], orb = s[14]}
 end
 
+local FALLBACK = nil
+local function detectFallback()
+  FALLBACK = nil
+  local ok, out, head = callApi("getPlanetStats", "__no_such_body__")
+  if ok and type(out[1]) == "string" then
+    FALLBACK = norm(stripPrefix(out[1]))
+    log(1, head .. " -> '" .. out[1] .. "' (API подставляет это тело вместо неизвестных, такие ответы отбрасываются)")
+  else
+    log(0, head .. " -> miss, подстановки нет")
+  end
+end
+
 local function queryStats(raw, quick)
   for _, c in ipairs(candidates(raw, quick)) do
     local ok, out, head = callApi("getPlanetStats", c)
     if ok then
       local s = (type(out[1]) == "table") and out[1] or out
       if type(s[1]) == "string" then
-        log(0, head .. " -> n=" .. out.n .. " " .. packStr(out, 1))
-        learn(raw, c)
-        RESOLVED[keyOf(raw)] = c
-        anyHit = true
-        return parseStats(out), c
+        local got = norm(stripPrefix(s[1]))
+        if FALLBACK and got == FALLBACK and norm(stripPrefix(c)) ~= FALLBACK then
+          log(1, head .. " -> REJECT (подстановка, пришло '" .. s[1] .. "')")
+        else
+          log(0, head .. " -> n=" .. out.n .. " " .. packStr(out, 1))
+          learn(raw, c)
+          RESOLVED[keyOf(raw)] = c
+          anyHit = true
+          return parseStats(out), c
+        end
       else
         log(1, head .. " -> MISS " .. packStr(out, 1))
       end
@@ -443,8 +460,8 @@ STY.crystal = {atm = {160,255,235,0.6,0.07}, tex = function(x,y,z,s)
   if (n*7) % 1 < 0.08 then r,g,b = r*1.2+20,g*1.2+20,b*1.2+20 end
   return r,g,b,0.75,0 end}
 
-local HINTS = {kerbol="star", moho="volcanic", eve="toxic", gilly="barren", earth="earth",
-  moon="moon", minmus="crystal", duna="desert", ike="moon", dres="plutoid", jool="storm",
+local HINTS = {kerbol="star", moho="volcanic", eve="toxic", gilly="barren", kerbin="earth",
+  mun="moon", minmus="crystal", duna="desert", ike="moon", dres="plutoid", jool="storm",
   laythe="ocean", vall="ice", tylo="barren", bop="moon", pol="desert", eeloo="ice", titan="venus"}
 local ALL_STYLES = {"gas","storm","ringed","earth","ocean","jungle","desert","barren","moon",
   "ice","toxic","lava","volcanic","venus","plutoid","crystal"}
@@ -462,10 +479,11 @@ local function styleFor(b)
     if st.landable == false and (st.radius or 0) > 6000 then
       local o = {"gas","storm","ringed"}; return o[seed % 3 + 1]
     end
-    local sun, pool = st.sun or 50, nil
-    if sun > 150 then pool = {"lava","volcanic","desert","venus"}
-    elseif sun > 60 then pool = {"earth","ocean","jungle","desert","venus","barren"}
-    elseif sun > 25 then pool = {"desert","barren","moon","toxic","plutoid"}
+    local sun, pool = st.sun or 1, nil
+    if sun > 20 then sun = sun / 100 end
+    if sun > 1.5 then pool = {"lava","volcanic","desert","venus"}
+    elseif sun > 0.6 then pool = {"earth","ocean","jungle","desert","venus","barren"}
+    elseif sun > 0.25 then pool = {"desert","barren","moon","toxic","plutoid"}
     else pool = {"ice","plutoid","crystal","moon"} end
     return pool[seed % #pool + 1]
   end
@@ -594,10 +612,33 @@ local function buildRows()
   end
 end
 
+local function adoptStar()
+  local todo = {}
+  for k, b in pairs(B) do
+    local st = b.st
+    if st and st.star and not st.parent and keyOf(st.star) ~= k then todo[#todo + 1] = {k, st.star} end
+  end
+  table.sort(todo, function(a, c) return a[1] < c[1] end)
+  for _, t in ipairs(todo) do
+    local k, starName = t[1], t[2]
+    local sk = keyOf(starName)
+    local sb = B[sk]
+    if not sb then sb = newBody(sk, starName, nil); sb.style = "star" end
+    if not B[k].parent then
+      B[k].parent = sk
+      local dup = false
+      for _, x in ipairs(sb.sats) do if x == k then dup = true end end
+      if not dup then sb.sats[#sb.sats + 1] = k end
+    end
+    if rootKey == nil or rootKey == k then rootKey = sk end
+  end
+end
+
 local function scan()
   B, ghosts, rootKey = {}, {}, nil
   logLines, logDropped, apiErrors = {}, 0, 0
   texCache = {}
+  detectFallback()
   splash("getCurrentPlanet()")
   local ok, out = callApi("getCurrentPlanet")
   local cur
@@ -616,6 +657,7 @@ local function scan()
     log(2, "ROOT = none (ни одно имя не дало ответа)")
   end
   probeRoster()
+  adoptStar()
   for _, b in pairs(B) do
     table.sort(b.sats, function(a, c)
       local sa = B[a] and B[a].st and B[a].st.sma or math.huge
@@ -838,7 +880,8 @@ local function drawList()
         local b = B[r.key]
         local sym = (b.style == "star" and "☼") or ((#b.sats > 0 or r.depth == 1) and "●" or "○")
         if b.stub then sym = "~" end
-        text = string.rep("  ", r.depth) .. sym .. " " .. b.name
+        local lf = (b.st and b.st.landable == true and " ▼") or (b.st and b.st.landable == false and " ×") or ""
+		text = string.rep("  ", r.depth) .. sym .. " " .. b.name .. lf
         if r.key == currentKey then text = pad(text, iw - 2) .. "◄" end
         col = b.stub and C.warn or C.text
         if r.key == currentKey then col = C.ok end
@@ -929,7 +972,9 @@ local function drawTelemetry(r, b)
   local hrs = type(st.rot) == "number" and string.format("  (%.1f h)", st.rot / 1000) or ""
   line("ROTATION", fnum(st.rot) .. " t" .. hrs)
   line("AXIAL TILT", fnum(st.tilt) .. " deg")
-  line("SUN POWER", fnum(st.sun) .. " %", C.text, st.sun or 0, 200)
+  local sp = st.sun
+  if type(sp) == "number" and sp > 20 then sp = sp / 100 end
+  line("SUN POWER", type(sp) == "number" and (fnum(sp * 100) .. " %") or "—", C.text, sp or 0, 2)
   line("PROCESSING LVL", fnum(st.proc))
   local names = {}
   for _, k in ipairs(b.sats) do if B[k] then names[#names + 1] = B[k].name end end
@@ -945,8 +990,8 @@ local MAP = {
   {id="duna",  lab="Дона",   key="duna",   x=.34, y=.38, link="sun"},
   {id="ike",   lab="Айк",    key="ike",    x=.22, y=.30, link="duna"},
   {id="dres",  lab="Дрес",   key="dres",   x=.70, y=.34, link="sun"},
-  {id="earth", lab="Земля",  key="earth",  x=.38, y=.70, link="sun", unc=true},
-  {id="moon",  lab="Луна",   key="moon",   x=.26, y=.80, link="earth"},
+  {id="earth", lab="Земля",  key="kerbin",  x=.38, y=.70, link="sun", unc=true},
+  {id="moon",  lab="Луна",   key="mun",   x=.26, y=.80, link="earth"},
   {id="minmus",lab="Минус",  key="minmus", x=.50, y=.82, link="earth", unc=true},
   {id="mal",   lab="Дал",    key="mal",    x=.64, y=.84},
   {id="urlium",lab="Urlium", key="urlium", x=.80, y=.90, link="mal", unc=true},
